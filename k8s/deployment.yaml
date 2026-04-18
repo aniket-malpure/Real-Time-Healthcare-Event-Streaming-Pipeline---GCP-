@@ -1,0 +1,146 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: healthcare-event-producer
+  namespace: data-engineering
+  labels:
+    app: healthcare-event-producer
+    team: data-engineering
+    environment: production
+  annotations:
+    description: "Publishes simulated healthcare events to Pub/Sub at ~58 events/sec"
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: healthcare-event-producer
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: healthcare-event-producer
+        team: data-engineering
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+    spec:
+      serviceAccountName: healthcare-producer-sa   # Workload Identity — no key files
+      terminationGracePeriodSeconds: 60
+
+      containers:
+        - name: producer
+          image: us-east1-docker.pkg.dev/cvs-health-data-eng/healthcare-pipeline/event-producer:latest
+          imagePullPolicy: Always
+
+          command: ["python", "-m", "producer.event_producer"]
+
+          env:
+            - name: GCP_PROJECT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: gcp-config
+                  key: project_id
+            - name: GCP_REGION
+              value: "us-east1"
+            - name: PUBSUB_TOPIC
+              value: "healthcare-events"
+            - name: PUBSUB_SUBSCRIPTION
+              value: "healthcare-events-sub"
+            - name: PRODUCER_BATCH_SIZE
+              value: "500"
+            - name: PRODUCER_INTERVAL_MS
+              value: "17"    # ~58 events/sec per replica × 3 replicas ≈ 5M/day
+
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 15
+
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            failureThreshold: 3
+
+      nodeSelector:
+        cloud.google.com/gke-nodepool: "data-eng-pool"
+
+      tolerations:
+        - key: "data-engineering"
+          operator: "Equal"
+          value: "true"
+          effect: "NoSchedule"
+
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchExpressions:
+                    - key: app
+                      operator: In
+                      values:
+                        - healthcare-event-producer
+                topologyKey: "kubernetes.io/hostname"
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: healthcare-producer-sa
+  namespace: data-engineering
+  annotations:
+    iam.gke.io/gcp-service-account: healthcare-producer@cvs-health-data-eng.iam.gserviceaccount.com
+
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: healthcare-event-producer-hpa
+  namespace: data-engineering
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: healthcare-event-producer
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 80
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 60
+      policies:
+        - type: Pods
+          value: 2
+          periodSeconds: 60
+    scaleDown:
+      stabilizationWindowSeconds: 300

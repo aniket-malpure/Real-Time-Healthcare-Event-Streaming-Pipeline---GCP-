@@ -1,0 +1,136 @@
+# =============================================================================
+# Cloud Build — CI/CD Pipeline
+# Real-Time Healthcare Event Streaming Pipeline
+# =============================================================================
+# Triggered on push to main branch or manually.
+# Steps:
+#   1. Install dependencies & run unit tests
+#   2. Build and push Docker image (producer)
+#   3. Deploy Dataflow streaming pipeline
+#   4. Roll out GKE producer deployment
+#   5. Smoke-test: verify Pub/Sub messages and BQ row counts
+# =============================================================================
+
+steps:
+
+  # ── Step 1: Unit tests ─────────────────────────────────────────────────────
+  - name: "python:3.11-slim"
+    id: "unit-tests"
+    entrypoint: bash
+    args:
+      - "-c"
+      - |
+        pip install -r requirements.txt --quiet
+        pip install pytest pytest-cov --quiet
+        pytest tests/ \
+          --cov=pipeline \
+          --cov=producer \
+          --cov-report=xml:coverage.xml \
+          --tb=short \
+          -q
+    env:
+      - "DATAFLOW_RUNNER=DirectRunner"
+      - "GCP_PROJECT_ID=${PROJECT_ID}"
+
+  # ── Step 2: Build producer Docker image ────────────────────────────────────
+  - name: "gcr.io/cloud-builders/docker"
+    id: "build-image"
+    waitFor: ["unit-tests"]
+    args:
+      - build
+      - "-t"
+      - "us-east1-docker.pkg.dev/${PROJECT_ID}/healthcare-pipeline/event-producer:${SHORT_SHA}"
+      - "-t"
+      - "us-east1-docker.pkg.dev/${PROJECT_ID}/healthcare-pipeline/event-producer:latest"
+      - "--cache-from"
+      - "us-east1-docker.pkg.dev/${PROJECT_ID}/healthcare-pipeline/event-producer:latest"
+      - "."
+
+  # ── Step 3: Push image to Artifact Registry ────────────────────────────────
+  - name: "gcr.io/cloud-builders/docker"
+    id: "push-image"
+    waitFor: ["build-image"]
+    args:
+      - push
+      - "--all-tags"
+      - "us-east1-docker.pkg.dev/${PROJECT_ID}/healthcare-pipeline/event-producer"
+
+  # ── Step 4: Deploy Dataflow streaming pipeline ─────────────────────────────
+  - name: "python:3.11-slim"
+    id: "deploy-dataflow"
+    waitFor: ["unit-tests"]
+    entrypoint: bash
+    args:
+      - "-c"
+      - |
+        pip install -r requirements.txt --quiet
+        python pipeline/streaming_pipeline.py \
+          --runner DataflowRunner \
+          --project ${PROJECT_ID} \
+          --region us-east1 \
+          --temp_location gs://${PROJECT_ID}-dataflow-temp/tmp \
+          --staging_location gs://${PROJECT_ID}-dataflow-temp/staging \
+          --streaming \
+          --update \
+          --job_name healthcare-streaming-pipeline
+    env:
+      - "GCP_PROJECT_ID=${PROJECT_ID}"
+      - "DATAFLOW_RUNNER=DataflowRunner"
+
+  # ── Step 5: Roll out GKE producer ──────────────────────────────────────────
+  - name: "gcr.io/cloud-builders/kubectl"
+    id: "deploy-gke"
+    waitFor: ["push-image", "deploy-dataflow"]
+    args:
+      - set
+      - image
+      - deployment/healthcare-event-producer
+      - "producer=us-east1-docker.pkg.dev/${PROJECT_ID}/healthcare-pipeline/event-producer:${SHORT_SHA}"
+      - "--namespace=data-engineering"
+    env:
+      - "CLOUDSDK_COMPUTE_REGION=us-east1"
+      - "CLOUDSDK_CONTAINER_CLUSTER=data-eng-cluster"
+
+  # ── Step 6: Wait for rollout ────────────────────────────────────────────────
+  - name: "gcr.io/cloud-builders/kubectl"
+    id: "wait-rollout"
+    waitFor: ["deploy-gke"]
+    args:
+      - rollout
+      - status
+      - deployment/healthcare-event-producer
+      - "--namespace=data-engineering"
+      - "--timeout=180s"
+    env:
+      - "CLOUDSDK_COMPUTE_REGION=us-east1"
+      - "CLOUDSDK_CONTAINER_CLUSTER=data-eng-cluster"
+
+  # ── Step 7: Smoke test ─────────────────────────────────────────────────────
+  - name: "python:3.11-slim"
+    id: "smoke-test"
+    waitFor: ["wait-rollout"]
+    entrypoint: bash
+    args:
+      - "-c"
+      - |
+        pip install google-cloud-bigquery --quiet
+        python tests/smoke_test.py \
+          --project ${PROJECT_ID} \
+          --dataset healthcare_streaming \
+          --min_rows_last_minute 50
+
+# Push images to Artifact Registry
+images:
+  - "us-east1-docker.pkg.dev/${PROJECT_ID}/healthcare-pipeline/event-producer:${SHORT_SHA}"
+  - "us-east1-docker.pkg.dev/${PROJECT_ID}/healthcare-pipeline/event-producer:latest"
+
+options:
+  machineType: "E2_HIGHCPU_8"
+  logging: CLOUD_LOGGING_ONLY
+  dynamic_substitutions: true
+
+timeout: "1800s"   # 30-minute total build timeout
+
+substitutions:
+  _ENV: "production"
+  _DATAFLOW_JOB_NAME: "healthcare-streaming-pipeline"
